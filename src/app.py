@@ -5,19 +5,61 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import RedirectResponse
+import hmac
 import os
+import secrets
 from pathlib import Path
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from starlette.middleware.sessions import SessionMiddleware
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
+
+teacher_username = os.getenv("TEACHER_USERNAME")
+teacher_password = os.getenv("TEACHER_PASSWORD")
+session_secret_key = os.getenv("SESSION_SECRET_KEY") or secrets.token_urlsafe(32)
+
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=session_secret_key,
+    session_cookie="teacher_session",
+    max_age=8 * 60 * 60,
+    same_site="lax",
+    https_only=os.getenv("SESSION_COOKIE_SECURE", "").lower() in {"1", "true", "yes"},
+)
 
 # Mount the static files directory
 current_dir = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=os.path.join(Path(__file__).parent,
           "static")), name="static")
+
+
+class TeacherLogin(BaseModel):
+    username: str
+    password: str
+
+
+def credentials_match(value: str, expected: str) -> bool:
+    return hmac.compare_digest(value.encode("utf-8"), expected.encode("utf-8"))
+
+
+def require_teacher(request: Request) -> None:
+    if not teacher_username or not teacher_password:
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher authentication is not configured",
+        )
+
+    session_username = request.session.get("teacher")
+    if not isinstance(session_username, str) or not credentials_match(
+        session_username, teacher_username
+    ):
+        raise HTTPException(status_code=401, detail="Teacher login required")
+
 
 # In-memory activity database
 activities = {
@@ -88,8 +130,50 @@ def get_activities():
     return activities
 
 
+@app.get("/auth/status")
+def get_auth_status(request: Request):
+    session_username = request.session.get("teacher")
+    authenticated = (
+        isinstance(session_username, str)
+        and bool(teacher_username)
+        and credentials_match(session_username, teacher_username)
+    )
+    return {
+        "authenticated": authenticated,
+        "configured": bool(teacher_username and teacher_password),
+    }
+
+
+@app.post("/auth/login")
+def login(credentials: TeacherLogin, request: Request):
+    if not teacher_username or not teacher_password:
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher authentication is not configured",
+        )
+
+    username_matches = credentials_match(credentials.username, teacher_username)
+    password_matches = credentials_match(credentials.password, teacher_password)
+    if not (username_matches and password_matches):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    request.session.clear()
+    request.session["teacher"] = teacher_username
+    return {"message": "Signed in as teacher"}
+
+
+@app.post("/auth/logout")
+def logout(request: Request):
+    request.session.clear()
+    return {"message": "Signed out"}
+
+
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(
+    activity_name: str,
+    email: str,
+    _: None = Depends(require_teacher),
+):
     """Sign up a student for an activity"""
     # Validate activity exists
     if activity_name not in activities:
@@ -111,7 +195,11 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(
+    activity_name: str,
+    email: str,
+    _: None = Depends(require_teacher),
+):
     """Unregister a student from an activity"""
     # Validate activity exists
     if activity_name not in activities:
